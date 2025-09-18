@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Zoomify — Stitched image sequence (Microscopy)</title>
+  <script src="openseadragon/openseadragon.min.js"></script>
+  <script src="openseadragon/openseadragon-scalebar.js"></script>
+  <style>
+    html, body { height: 100%; margin: 0; background:#111; color:#fff; font:14px/1.35 system-ui, Arial, sans-serif; }
+    #osd { position:absolute; inset:0; }
+    #label {
+      position:absolute; top:12px; left:50%; transform:translateX(-50%);
+      z-index:10; background:rgba(0,0,0,.55); padding:6px 12px; border-radius:8px;
+      pointer-events:none; user-select:none; font-weight:600; opacity:.95; max-width:80vw; text-align:center;
+    }
+    #err {
+      position:absolute; bottom:10px; left:50%; transform:translateX(-50%);
+      background:rgba(200,0,0,.25); border:1px solid rgba(255,80,80,.5);
+      padding:6px 10px; border-radius:6px; max-width:90vw; font-size:12px; display:none;
+    }
+    .toolbar {
+      position:absolute; right:12px; bottom:12px; z-index:20; display:flex; gap:8px; flex-wrap:wrap;
+      background:rgba(0,0,0,.45); border:1px solid rgba(255,255,255,.15); padding:8px; border-radius:10px;
+      backdrop-filter: blur(4px);
+    }
+    .toolbar button {
+      appearance:none; border:1px solid rgba(255,255,255,.25); background:#1b1b1b; color:#fff;
+      padding:6px 10px; border-radius:8px; cursor:pointer; font-weight:600;
+    }
+    .toolbar button.active { background:#2b2b2b; border-color:#6cf; box-shadow:0 0 0 2px rgba(102,204,255,.25) inset; }
+    .toolbar button:disabled { opacity:.5; cursor:not-allowed; }
+  </style>
+</head>
+<body>
+  <div id="label">Loading…</div>
+  <div id="osd"></div>
+  <div id="err"></div>
+
+  <!-- Toolbar: Prev / Overlay / Next -->
+  <div class="toolbar">
+    <button id="prevBtn" title="Previous (←)" aria-label="Previous">◀ Prev</button>
+    <button id="overlayBtn" title="Toggle overlay (O)" aria-pressed="false">Overlay: OFF</button>
+    <button id="nextBtn" title="Next (→)" aria-label="Next">Next ▶</button>
+  </div>
+
+  <script>
+    // ── Microscopy scale ───────────────────────────────────────────────────────
+    const PIXELS_PER_MICRON = 8.0453;                  // px / µm
+    const PIXELS_PER_METER  = PIXELS_PER_MICRON * 1e6; // px / m
+    const FILE_FORMAT = "png"; // your tiles are PNG
+
+    // 10 images: base + overlay dirs
+    const items = [
+      { base: "Run72TR_bottom_left_zoomify",   overlay: "Run72TR_bottom_left_overlay_zoomify",   title: "1. Run72TR_bottom_left.tif"   },
+      { base: "Run63TR_top_right_zoomify",     overlay: "Run63TR_top_right_overlay_zoomify",     title: "2. Run63TR_top_right.tif"     },
+      { base: "Run72BR_top_right_zoomify",     overlay: "Run72BR_top_right_overlay_zoomify",     title: "3. Run72BR_top_right.tif"     },
+      { base: "Run68TR_top_right_zoomify",     overlay: "Run68TR_top_right_overlay_zoomify",     title: "4. Run68TR_top_right.tif"     },
+      { base: "Run25BR_top_right_zoomify",     overlay: "Run25BR_top_right_overlay_zoomify",     title: "5. Run25BR_top_right.tif"     },
+      { base: "Run25BR_bottom_left_zoomify",   overlay: "Run25BR_bottom_left_overlay_zoomify",   title: "6. Run25BR_bottom_left.tif"   },
+      { base: "Run72BR_top_left_zoomify",      overlay: "Run72BR_top_left_overlay_zoomify",      title: "7. Run72BR_top_left.tif"      },
+      { base: "Run102TR_top_left_zoomify",     overlay: "Run102TR_top_left_overlay_zoomify",     title: "8. Run102TR_top_left.tif"     },
+      { base: "Run50TL_top_right_zoomify",     overlay: "Run50TL_top_right_overlay_zoomify",     title: "9. Run50TL_top_right.tif"     },
+      { base: "Run72BL_top_right_zoomify",     overlay: "Run72BL_top_right_overlay_zoomify",     title: "10. Run72BL_top_right.tif"    }
+    ];
+
+    const labelEl = document.getElementById('label');
+    const errEl   = document.getElementById('err');
+    const overlayBtn = document.getElementById('overlayBtn');
+    const prevBtn = document.getElementById('prevBtn');
+    const nextBtn = document.getElementById('nextBtn');
+
+    // Load Zoomify ImageProperties.xml
+    async function loadZoomifyProps(baseDir) {
+      const candidates = [`${baseDir}/ImageProperties.xml`, `${baseDir}/imageproperties.xml`];
+      let lastErr = null;
+      for (const url of candidates) {
+        try {
+          const res = await fetch(url, { cache: "no-store" });
+          if (!res.ok) { lastErr = `${url} → HTTP ${res.status}`; continue; }
+          const text = await res.text();
+          const xml  = new DOMParser().parseFromString(text, "text/xml");
+          const props = xml.getElementsByTagName("IMAGE_PROPERTIES")[0];
+          if (!props) throw new Error("Missing <IMAGE_PROPERTIES>");
+          const width    = parseInt(props.getAttribute("WIDTH"));
+          const height   = parseInt(props.getAttribute("HEIGHT"));
+          const tileSize = parseInt(props.getAttribute("TILESIZE")) || 256;
+          return { width, height, tileSize, fileFormat: FILE_FORMAT };
+        } catch (e) { lastErr = `${url} → ${e.message}`; }
+      }
+      throw new Error(`Could not read ImageProperties.xml in ${baseDir}. Last: ${lastErr}`);
+    }
+
+    function asZoomifySource(dir, props) {
+      return {
+        type: "zoomifytileservice",
+        tilesUrl: dir + "/",
+        width: props.width,
+        height: props.height,
+        tileSize: props.tileSize,
+        fileFormat: props.fileFormat
+      };
+    }
+
+    (async () => {
+      try {
+        let idx = 0;            // current image index
+        let overlayOn = false;  // overlay toggle state
+        let overlayItem = null; // OSD TiledImage for overlay
+
+        const viewer = OpenSeadragon({
+          id: 'osd',
+          prefixUrl: 'openseadragon/images/',
+          showNavigator: false,
+          sequenceMode: false,        // manual paging to keep layers locked
+          preserveViewport: true,
+          constrainDuringPan: true,   // <-- keep constraints active while panning
+          visibilityRatio: 0.8        // <-- require at least 50% image visibility
+        });
+
+        // Microscopy scalebar
+        viewer.scalebar({
+          type: OpenSeadragon.ScalebarType.MICROSCOPY,
+          pixelsPerMeter: PIXELS_PER_METER,
+          minWidth: "120px",
+          xOffset: 12,
+          yOffset: 12,
+          location: OpenSeadragon.ScalebarLocation.BOTTOM_LEFT,
+          stayInsideImage: true,
+          color: "#ffffff",
+          fontColor: "#ffffff",
+          backgroundColor: "rgba(0,0,0,0.5)",
+          barThickness: 3
+        });
+
+        function updateLabel() {
+          const entry = items[idx];
+          labelEl.textContent = `${entry.title}${overlayOn ? ' (overlay)' : ''}`;
+        }
+
+        function updateNav() {
+          prevBtn.disabled = idx === 0;
+          nextBtn.disabled = idx === items.length - 1;
+        }
+
+        async function loadPair(newIdx, keepView=true) {
+          // Save current view
+          const bounds = viewer.viewport?.getBounds(true);
+          const center = viewer.viewport?.getCenter(true);
+          const zoom   = viewer.viewport?.getZoom(true);
+
+          // Clear current world (remove both layers)
+          viewer.world.removeAll();
+
+          idx = newIdx;
+          updateNav();
+
+          const entry = items[idx];
+
+          const baseProps    = await loadZoomifyProps(entry.base);
+          const overlayProps = await loadZoomifyProps(entry.overlay);
+
+          const baseSrc    = asZoomifySource(entry.base, baseProps);
+          const overlaySrc = asZoomifySource(entry.overlay, overlayProps);
+
+          // Open base
+          await new Promise((resolve, reject) => {
+            viewer.addTiledImage({
+              tileSource: baseSrc,
+              success: () => resolve(),
+              error: (e) => reject(e)
+            });
+          });
+
+          // Open overlay (on top)
+          overlayItem = await new Promise((resolve, reject) => {
+            viewer.addTiledImage({
+              tileSource: overlaySrc,
+              opacity: overlayOn ? 1 : 0,
+              success: ({ item }) => resolve(item),
+              error: (e) => reject(e)
+            });
+          });
+
+          // Restore view
+          if (keepView && bounds && center && zoom) {
+            viewer.viewport.zoomTo(zoom, center, true);
+          } else {
+            viewer.viewport.goHome(true);
+          }
+          // Enforce the 50% background limit after any restore
+          viewer.viewport.applyConstraints();
+
+          updateLabel();
+        }
+
+        // Initial load
+        await loadPair(0, /*keepView=*/false);
+
+        // Buttons
+        prevBtn.onclick = async () => { if (idx > 0) await loadPair(idx - 1, true); };
+        nextBtn.onclick = async () => { if (idx < items.length - 1) await loadPair(idx + 1, true); };
+
+        // Overlay button toggles only opacity (no reload)
+        overlayBtn.onclick = () => {
+          overlayOn = !overlayOn;
+          overlayBtn.textContent = `Overlay: ${overlayOn ? 'ON' : 'OFF'}`;
+          overlayBtn.classList.toggle('active', overlayOn);
+          overlayBtn.setAttribute('aria-pressed', overlayOn ? 'true' : 'false');
+          if (overlayItem) overlayItem.setOpacity(overlayOn ? 1 : 0);
+          updateLabel();
+        };
+
+        // Keyboard navigation
+        window.addEventListener('keydown', async (e) => {
+          if (e.key === 'ArrowRight') { if (idx < items.length - 1) await loadPair(idx + 1, true); }
+          else if (e.key === 'ArrowLeft') { if (idx > 0) await loadPair(idx - 1, true); }
+          else if (/^[1-9]$/.test(e.key)) {
+            const target = Math.min(parseInt(e.key, 10) - 1, items.length - 1);
+            await loadPair(target, true);
+          } else if (e.key === '0') {
+            await loadPair(9, true);
+          } else if (e.key.toLowerCase() === 'o') {
+            overlayBtn.click();
+          }
+        });
+
+        // Error helpers
+        viewer.addHandler('tile-load-failed', (e) => {
+          errEl.style.display = 'block';
+          errEl.textContent = `Tile failed: ${e.message || 'HTTP error'} — ${e.tile?.url || ''}`;
+          console.error('Tile failed', e);
+        });
+        viewer.addHandler('open-failed', (e) => {
+          errEl.style.display = 'block';
+          errEl.textContent = `Open failed: ${e.message || 'unknown error'}`;
+          console.error('Open failed', e);
+        });
+      } catch (e) {
+        errEl.style.display = 'block';
+        errEl.textContent = e.message;
+        console.error(e);
+      }
+    })();
+  </script>
+</body>
+</html>
